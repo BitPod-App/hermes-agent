@@ -495,6 +495,23 @@ def _event_reply_parent_id(event: dict) -> Optional[str]:
     return reply_id or root_id or last_e
 
 
+def _has_owner_attestation(event: dict) -> bool:
+    """True when the event carries a NIP-OA ``auth`` owner-attestation tag: Buzz's mark of an agent
+    acting for its owner (this adapter attaches one to everything it sends when configured)."""
+    tags = event.get("tags")
+    return isinstance(tags, list) and any(
+        isinstance(tag, (list, tuple)) and len(tag) > 1 and tag[0] == "auth" for tag in tags)
+
+
+def _allow_bots_mode(raw) -> str:
+    """``allow_bots`` normalized to none | mentions | all. Unset or unknown keeps upstream behaviour (all)."""
+    value = str(raw if raw is not None else "all").strip().lower()
+    if value in ("none", "mentions", "all"):
+        return value
+    logger.warning("Buzz: unknown allow_bots=%r; treating as 'all'", raw)
+    return "all"
+
+
 def _p_tagged(event: dict, pubkey: str) -> bool:
     """True when the event carries a ``p`` tag equal to *pubkey* (case-insensitive)."""
     tags = event.get("tags")
@@ -538,6 +555,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         _rm_cfg = _setting_or("BUZZ_REQUIRE_MENTION", extra, "require_mention", True)
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
         self._reply_to_mode: str = _reply_to_mode(config, extra)
+        # allow_bots (Slack/Discord parity): which posts from other agents (owner-attested or bot_users) may
+        # start a turn. "all" (default) = upstream behaviour; "mentions" = only posts that address this agent;
+        # "none" = never. Buzz's allowlist still applies to agents: this setting only narrows.
+        self._allow_bots: str = _allow_bots_mode(_setting_or("BUZZ_ALLOW_BOTS", extra, "allow_bots", "all"))
         # Inbound transport: "auto" (WebSocket with poll fallback), "websocket" (required), "poll".
         _transport_raw = _scoped_platform_setting("BUZZ_TRANSPORT", extra, "transport")
         _transport = (_transport_raw or str(extra.get("transport", "auto") or "auto")).strip().lower()
@@ -1469,7 +1490,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         reply_to_is_own = bool(reply_meta is not None and reply_meta[0] == self._self_pubkey)
         # Channels dispatch only when addressed (@mention or p-tag) or replying to us (Signal/WhatsApp parity),
         # unless require_mention is off. DMs always dispatch.
-        if not is_dm and self.require_mention and not self._is_addressed(event) and not reply_to_is_own:
+        addressed = self._is_addressed(event)
+        # The agent-author test is local to the allow_bots drop and is NOT passed on as SessionSource.is_bot:
+        # the gateway's bot loop guard keys its hop chain per channel and resets it only on a human post, so on a
+        # channel where agents hop to each other it would stop addressed hops from waking their target.
+        is_bot = self._is_bot_author(pubkey, event)
+        if is_bot and self._drop_bot_post(addressed):
+            # Dropped here, before handle_message, so a busy session never queues it either.
+            logger.debug("Buzz: dropping agent post %s under allow_bots=%s", event_id[:8], self._allow_bots)
+            return
+        if not is_dm and self.require_mention and not addressed and not reply_to_is_own:
             return
         # Adapter-level allow-list (gateway also applies it centrally); empty = no filter.
         if self._allowed_pubkeys and pubkey not in self._allowed_pubkeys:
@@ -1504,6 +1534,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             reply_to_is_own_message=reply_to_is_own, media_urls=[attachment.path for attachment in attachments],
             media_types=[attachment.media_type for attachment in attachments], message_type=message_type, raw_message=event,
         )
+
+    def _is_bot_author(self, pubkey: str, event: dict) -> bool:
+        """An agent's post: owner-attested (NIP-OA ``auth`` tag) or listed in ``bot_users``."""
+        from gateway.bot_loop_guard import configured_bot_user
+        return _has_owner_attestation(event) or configured_bot_user(getattr(self, "config", None), pubkey)
+
+    def _drop_bot_post(self, addressed: bool) -> bool:
+        """allow_bots gate (Slack ``_drop_bot_sender`` parity): ``none`` drops every agent post, ``mentions``
+        those that don't address this agent themselves. A reply to our own message is not a mention."""
+        return self._allow_bots == "none" or (self._allow_bots == "mentions" and not addressed)
 
     # ── DM classification: DMs leak in via ``channels list`` as "group"; a real channel's p-tag is only addressing ──
 
@@ -1819,7 +1859,7 @@ _YAML_BRIDGE = (  # (extra key, env var, kind) for apply_yaml_bridge
     ("channels", "BUZZ_CHANNELS", "csv"), ("allowed_users", "BUZZ_ALLOWED_USERS", "csv"),
     ("reaction_only_users", "BUZZ_REACTION_ONLY_USERS", "csv"), ("allow_all_users", "BUZZ_ALLOW_ALL_USERS", "lower"),
     ("require_mention", "BUZZ_REQUIRE_MENTION", "lower"), ("reply_in_thread", "BUZZ_REPLY_IN_THREAD", "lower"),
-    ("reply_to_mode", "BUZZ_REPLY_TO_MODE", "lower"),
+    ("reply_to_mode", "BUZZ_REPLY_TO_MODE", "lower"), ("allow_bots", "BUZZ_ALLOW_BOTS", "lower"),
 )
 
 
