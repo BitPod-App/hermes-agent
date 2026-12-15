@@ -755,7 +755,10 @@ class SessionAuthority:
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
         from gateway.session_ingress_media import abandon_capture, capture_lease
-        async with self._route_turn(event) as fence:
+        from gateway.ingress_retry import RetryBudget, retry_ingress
+        from gateway.session_retry_admission import bound_rewrite
+
+        async def attempt():
             with capture_lease(self) as scope:  # captured bytes are held until commit or refusal
                 try:
                     return await self._admit_native(event, fence)
@@ -765,6 +768,15 @@ class SessionAuthority:
                     if not scope.write_started:
                         await abandon_capture(scope)
                     raise
+        # A fault is tried again inside the route's turn: a later input of the chat stays behind it and a
+        # /stop still fences it. Only with a provider id, which resolves to the row if one did commit; and
+        # never a /retry re-send, whose transcript rewrite is taken once.
+        # A startup replay spends what is left of its own budget.
+        budget = RetryBudget(())
+        if getattr(event, 'message_id', None) and bound_rewrite() is None:
+            budget = getattr(event, '_startup_retry', None) or RetryBudget()
+        async with self._route_turn(event) as fence:
+            return await retry_ingress(attempt, 'Admission of an inbound message', budget)
 
     @contextlib.asynccontextmanager
     async def _route_turn(self, event):
