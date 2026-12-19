@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 from gateway.platforms.base import (
     BasePlatformAdapter, CachedMedia, SendResult, cache_media_bytes_async,
 )
-from gateway.platforms.helpers import cancel_task
+from gateway.platforms.helpers import authorization_ready, cancel_task, receive_with_retry
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
 from plugins.platforms.buzz.buzz_cursors import _SEEN_CAP, BuzzCursorMixin
@@ -1334,7 +1334,13 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         """Handle a batch, trim, and persist only when the cursor moved (idle channels don't rewrite the file)."""
         before = self._cursor_mark(state)
         for event in events:
-            await self._handle_event(channel_id, state, event)
+            fresh = str(event.get("id") or "") not in state["seen"]
+
+            async def receive() -> None:
+                if fresh:  # a failed try marked it seen; one given up on stays seen, or a reconnect replays it
+                    state["seen"].pop(str(event.get("id") or ""), None)
+                await self._handle_event(channel_id, state, event)
+            await receive_with_retry(receive, "Buzz: receiving a message")
         self._trim_seen(state)
         if self._cursor_mark(state) != before:  # never past a busy input held uncommitted (serial reader)
             from gateway.session_ingress_burst import when_returned_inputs_durable
@@ -1485,7 +1491,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Attachment fetch spends credentials: only the gateway's explicit ``True`` permits it (else fail closed).
         # The message still dispatches so GatewayRunner can apply denial/pairing.
         chat_type = "dm" if is_dm else "group"
-        fetch_allowed = bool(attachment_metadata) and self._is_sender_authorized(pubkey, chat_type, channel_id) is True
+        fetch_allowed = bool(attachment_metadata) and await authorization_ready(self) and self._is_sender_authorized(pubkey, chat_type, channel_id) is True
         attachments = await self._cache_inbound_attachments(attachment_metadata) if fetch_allowed else []
         if rejected_attachments:
             dispatch_text = f"{dispatch_text}\n{self._attachment_rejection_note(rejected_attachments)}".strip()
